@@ -31,73 +31,41 @@ def ensure_user_exists(telegram_id):
                 INSERT INTO user_words (user_id, word_id)
                 SELECT u.id, w.id
                 FROM users u
-                CROSS JOIN words w
-                WHERE u.telegram_id = %s AND w.is_common = TRUE
-                ON CONFLICT DO NOTHING;
+                JOIN words w ON w.is_common = TRUE
+                WHERE u.telegram_id = %s
+                ON CONFLICT (user_id, word_id) DO NOTHING;
             """, (telegram_id,))
 
 
 def add_user_word(telegram_id, en_word, ru_translate):
-    print(f"🔵 add_user_word вызван: telegram_id={telegram_id}, en_word={en_word}, ru_translate={ru_translate}")
-    
-    try:
-        with get_connection() as conn:
-            print("🟢 Соединение с БД установлено")
-            
-            with conn.cursor() as cur:
-                # 1. Убедимся, что пользователь существует
-                cur.execute("""
-                    INSERT INTO users (telegram_id)
-                    VALUES (%s)
-                    ON CONFLICT (telegram_id) DO NOTHING;
-                """, (telegram_id,))
-                print("🟢 Пользователь проверен/создан")
-                
-                # 2. Добавляем слово
-                cur.execute("""
-                    INSERT INTO words (en_word, ru_translate, is_common)
-                    VALUES (%s, %s, FALSE)
-                    RETURNING id;
-                """, (en_word, ru_translate))
-                result = cur.fetchone()
-                print(f"🟢 Результат INSERT в words: {result}")
-                
-                if not result:
-                    raise Exception("Не удалось добавить слово в БД")
-                word_id = result[0]
-                
-                # 3. Привязываем к пользователю
-                cur.execute("""
-                    INSERT INTO user_words (user_id, word_id)
-                    SELECT u.id, %s
-                    FROM users u
-                    WHERE u.telegram_id = %s;
-                """, (word_id, telegram_id))
-                print(f"🟢 Слово {word_id} привязано к пользователю {telegram_id}")
-                
-                conn.commit()
-                print("✅ Транзакция закоммичена")
-                
-                # Проверим, что слово действительно добавилось
-                cur.execute("""
-                    SELECT w.en_word, w.ru_translate
-                    FROM words w
-                    JOIN user_words uw ON w.id = uw.word_id
-                    JOIN users u ON uw.user_id = u.id
-                    WHERE u.telegram_id = %s AND w.en_word = %s;
-                """, (telegram_id, en_word))
-                
-                check = cur.fetchone()
-                if check:
-                    print(f"✅ Слово {check[0]} → {check[1]} успешно найдено в БД после добавления")
-                else:
-                    print(f"❌ Слово НЕ найдено в БД после добавления!")
-                    
-    except Exception as e:
-        print(f"🔴 ОШИБКА в add_user_word: {type(e).__name__}: {e}")
-        import traceback
-        traceback.print_exc()
-        raise
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            # 1. Получаем user_id (создаём, если нет)
+            cur.execute("""
+                INSERT INTO users (telegram_id)
+                VALUES (%s)
+                ON CONFLICT (telegram_id) DO UPDATE
+                SET telegram_id = EXCLUDED.telegram_id
+                RETURNING id;
+            """, (telegram_id,))
+            user_id = cur.fetchone()[0]
+
+            # 2. Добавляем слово
+            cur.execute("""
+                INSERT INTO words (en_word, ru_translate, is_common)
+                VALUES (%s, %s, FALSE)
+                ON CONFLICT (en_word, ru_translate) DO UPDATE
+                SET is_common = FALSE
+                RETURNING id;
+            """, (en_word, ru_translate))
+            word_id = cur.fetchone()[0]
+
+            # 3. Привязываем к пользователю
+            cur.execute("""
+                INSERT INTO user_words (user_id, word_id)
+                VALUES (%s, %s)
+                ON CONFLICT (user_id, word_id) DO NOTHING;
+            """, (user_id, word_id))
 
 
 def get_random_word_and_fake_options(telegram_id):
@@ -121,12 +89,15 @@ def get_random_word_and_fake_options(telegram_id):
             
             # Получаем 3 неправильных перевода
             cur.execute("""
-                SELECT en_word
-                FROM words
-                WHERE en_word != %s
+                SELECT w.en_word
+                FROM words w
+                JOIN user_words uw ON w.id = uw.word_id
+                JOIN users u ON uw.user_id = u.id
+                WHERE u.telegram_id = %s
+                  AND w.en_word != %s
                 ORDER BY RANDOM()
                 LIMIT 3;
-                """, (correct_en,))
+            """, (telegram_id, correct_en))
             fake_options = [row[0] for row in cur.fetchall()]
             
             # Если не хватает — добавим заглушки
